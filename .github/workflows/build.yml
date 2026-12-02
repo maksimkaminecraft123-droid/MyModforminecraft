@@ -17,17 +17,23 @@ jobs:
           cat > README.md <<'NS_EOF'
           # Новое государство (Fabric 1.21.1)
 
-          ## Запуск
-          1. Нужен JDK 21 и IntelliJ IDEA.
-          2. Gradle wrapper не включён: создай пустой проект на https://fabricmc.net/develop/template
-             (1.21.1), скопируй из него папку `gradle/`, файлы `gradlew`, `gradlew.bat`, затем
-             замени/добавь файлы из этого архива (src, build.gradle, gradle.properties, settings.gradle).
-          3. Открой в IntelliJ, дождись импорта, запусти конфигурацию `Minecraft Client`.
+          ## Сборка через GitHub
+          1. Положи этот файл в репозиторий как `.github/workflows/build.yml`.
+          2. Вкладка Actions -> запуск build -> внизу Artifacts -> newstate-mod.
+          3. Из архива возьми `newstate-0.2.0.jar` и положи в папку `mods` вместе с Fabric API.
+             Старый `newstate-0.1.0.jar` из папки `mods` удали.
 
-          ## Что сделано (шаг 1)
+          ## Что сделано
+          ### Шаг 1
           - Предмет "Новое государство" выдаётся при первом входе в мир.
           - В руке показывает зелёную границу 128x128 вокруг игрока.
-          - ПКМ — заглушка (окно будет на шаге 2).
+
+          ### Шаг 2
+          - ПКМ с флагом открывает окно основания: название (3-24 символа), два цвета и узор флага.
+          - Кнопка "Основать" фиксирует территорию 128x128 вокруг места, где стоит игрок.
+          - Государство сохраняется в мире, зона больше не двигается за игроком.
+          - Одно государство на игрока. Территории не могут пересекаться, названия уникальны.
+          - Основать государство можно только в Верхнем мире.
           NS_EOF
           mkdir -p "$(dirname build.gradle)"
           cat > build.gradle <<'NS_EOF'
@@ -81,7 +87,7 @@ jobs:
           loader_version=0.16.9
           fabric_version=0.115.0+1.21.1
 
-          mod_version=0.1.0
+          mod_version=0.2.0
           maven_group=com.newstate
           archives_base_name=newstate
           NS_EOF
@@ -100,11 +106,20 @@ jobs:
           package com.newstate;
 
           import com.newstate.item.ModItems;
+          import com.newstate.net.FoundStatePayload;
+          import com.newstate.net.StateSyncPayload;
+          import com.newstate.state.FlagStyle;
           import com.newstate.state.GivenFlagsState;
+          import com.newstate.state.StatesState;
           import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
           import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
           import net.minecraft.item.ItemStack;
+          import net.minecraft.server.MinecraftServer;
           import net.minecraft.server.network.ServerPlayerEntity;
+          import net.minecraft.text.Text;
+          import net.minecraft.world.World;
           import org.slf4j.Logger;
           import org.slf4j.LoggerFactory;
 
@@ -112,33 +127,541 @@ jobs:
               public static final String MOD_ID = "newstate";
               public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 
+              public static final int NAME_MIN = 3;
+              public static final int NAME_MAX = 24;
+
               @Override
               public void onInitialize() {
                   ModItems.register();
 
+                  PayloadTypeRegistry.playS2C().register(StateSyncPayload.ID, StateSyncPayload.CODEC);
+                  PayloadTypeRegistry.playC2S().register(FoundStatePayload.ID, FoundStatePayload.CODEC);
+
                   // Флаг выдаётся один раз каждому игроку при первом входе в мир
                   ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
                       ServerPlayerEntity player = handler.getPlayer();
-                      GivenFlagsState state = GivenFlagsState.get(server);
-                      if (state.markGiven(player.getUuid())) {
+                      GivenFlagsState given = GivenFlagsState.get(server);
+                      if (given.markGiven(player.getUuid())) {
                           player.getInventory().offerOrDrop(new ItemStack(ModItems.STATE_FLAG));
                       }
+                      sendOwnState(server, player);
                   });
+
+                  // Игрок нажал "Основать" в окне
+                  ServerPlayNetworking.registerGlobalReceiver(FoundStatePayload.ID,
+                          (payload, context) -> found(context.player(), payload));
 
                   LOGGER.info("Новое государство: мод загружен");
               }
+
+              private static void sendOwnState(MinecraftServer server, ServerPlayerEntity player) {
+                  StatesState.Data d = StatesState.get(server).getState(player.getUuid());
+                  if (d != null) {
+                      ServerPlayNetworking.send(player, new StateSyncPayload(d.name(), d.style(), d.minX(), d.minZ()));
+                  }
+              }
+
+              private static void fail(ServerPlayerEntity player, String key) {
+                  player.sendMessage(Text.translatable(key), false);
+              }
+
+              private static void found(ServerPlayerEntity player, FoundStatePayload payload) {
+                  MinecraftServer server = player.getServer();
+                  if (server == null) return;
+
+                  String name = payload.name().trim();
+                  int len = name.codePointCount(0, name.length());
+                  if (len < NAME_MIN || len > NAME_MAX) {
+                      fail(player, "message.newstate.bad_name");
+                      return;
+                  }
+                  if (!FlagStyle.isValid(payload.style())) {
+                      return;
+                  }
+                  if (!player.getMainHandStack().isOf(ModItems.STATE_FLAG)
+                          && !player.getOffHandStack().isOf(ModItems.STATE_FLAG)) {
+                      fail(player, "message.newstate.no_flag");
+                      return;
+                  }
+                  if (player.getWorld().getRegistryKey() != World.OVERWORLD) {
+                      fail(player, "message.newstate.wrong_dimension");
+                      return;
+                  }
+
+                  StatesState states = StatesState.get(server);
+                  if (states.getState(player.getUuid()) != null) {
+                      fail(player, "message.newstate.already_exists");
+                      return;
+                  }
+                  if (states.nameTaken(name)) {
+                      fail(player, "message.newstate.name_taken");
+                      return;
+                  }
+
+                  int minX = player.getBlockX() - 64;
+                  int minZ = player.getBlockZ() - 64;
+                  if (states.overlaps(minX, minZ)) {
+                      fail(player, "message.newstate.overlap");
+                      return;
+                  }
+
+                  StatesState.Data data = new StatesState.Data(name, payload.style(), minX, minZ);
+                  states.put(player.getUuid(), data);
+                  sendOwnState(server, player);
+
+                  server.getPlayerManager().broadcast(
+                          Text.translatable("message.newstate.founded_broadcast", player.getName(), name), false);
+                  LOGGER.info("Основано государство '{}' игроком {}", name, player.getName().getString());
+              }
+          }
+          NS_EOF
+          mkdir -p "$(dirname src/main/java/com/newstate/net/StateSyncPayload.java)"
+          cat > src/main/java/com/newstate/net/StateSyncPayload.java <<'NS_EOF'
+          package com.newstate.net;
+
+          import com.newstate.NewStateMod;
+          import net.minecraft.network.RegistryByteBuf;
+          import net.minecraft.network.codec.PacketCodec;
+          import net.minecraft.network.codec.PacketCodecs;
+          import net.minecraft.network.packet.CustomPayload;
+          import net.minecraft.util.Identifier;
+
+          /** Сервер -> клиент: данные государства игрока. */
+          public record StateSyncPayload(String name, int style, int minX, int minZ) implements CustomPayload {
+              public static final CustomPayload.Id<StateSyncPayload> ID =
+                      new CustomPayload.Id<>(Identifier.of(NewStateMod.MOD_ID, "state_sync"));
+
+              public static final PacketCodec<RegistryByteBuf, StateSyncPayload> CODEC = PacketCodec.tuple(
+                      PacketCodecs.STRING, StateSyncPayload::name,
+                      PacketCodecs.VAR_INT, StateSyncPayload::style,
+                      PacketCodecs.VAR_INT, StateSyncPayload::minX,
+                      PacketCodecs.VAR_INT, StateSyncPayload::minZ,
+                      StateSyncPayload::new);
+
+              @Override
+              public CustomPayload.Id<? extends CustomPayload> getId() {
+                  return ID;
+              }
+          }
+          NS_EOF
+          mkdir -p "$(dirname src/main/java/com/newstate/net/FoundStatePayload.java)"
+          cat > src/main/java/com/newstate/net/FoundStatePayload.java <<'NS_EOF'
+          package com.newstate.net;
+
+          import com.newstate.NewStateMod;
+          import net.minecraft.network.RegistryByteBuf;
+          import net.minecraft.network.codec.PacketCodec;
+          import net.minecraft.network.codec.PacketCodecs;
+          import net.minecraft.network.packet.CustomPayload;
+          import net.minecraft.util.Identifier;
+
+          /** Клиент -> сервер: "основать государство" с названием и стилем флага. */
+          public record FoundStatePayload(String name, int style) implements CustomPayload {
+              public static final CustomPayload.Id<FoundStatePayload> ID =
+                      new CustomPayload.Id<>(Identifier.of(NewStateMod.MOD_ID, "found_state"));
+
+              public static final PacketCodec<RegistryByteBuf, FoundStatePayload> CODEC = PacketCodec.tuple(
+                      PacketCodecs.STRING, FoundStatePayload::name,
+                      PacketCodecs.VAR_INT, FoundStatePayload::style,
+                      FoundStatePayload::new);
+
+              @Override
+              public CustomPayload.Id<? extends CustomPayload> getId() {
+                  return ID;
+              }
+          }
+          NS_EOF
+          mkdir -p "$(dirname src/main/java/com/newstate/state/FlagStyle.java)"
+          cat > src/main/java/com/newstate/state/FlagStyle.java <<'NS_EOF'
+          package com.newstate.state;
+
+          /** Стиль флага: два цвета (0-15) и узор, упакованные в одно число. */
+          public final class FlagStyle {
+              private FlagStyle() {}
+
+              public static final int[] RGB = {
+                      0xF9FFFE, 0xF9801D, 0xC74EBD, 0x3AB3DA,
+                      0xFED83D, 0x80C71F, 0xF38BAA, 0x474F52,
+                      0x9D9D97, 0x169C9C, 0x8932B8, 0x3C44AA,
+                      0x835432, 0x5E7C16, 0xB02E26, 0x1D1D21
+              };
+
+              /** 0 сплошной, 1 горизонтальная полоса, 2 вертикальная полоса, 3 крест, 4 рамка */
+              public static final int PATTERNS = 5;
+
+              public static int pack(int c1, int c2, int pattern) {
+                  return (c1 & 15) | ((c2 & 15) << 4) | (pattern << 8);
+              }
+
+              public static int color1(int style) { return style & 15; }
+              public static int color2(int style) { return (style >> 4) & 15; }
+              public static int pattern(int style) { return (style >> 8) & 0xFF; }
+
+              public static boolean isValid(int style) {
+                  return style >= 0 && (style >> 8) < PATTERNS;
+              }
+          }
+          NS_EOF
+          mkdir -p "$(dirname src/main/java/com/newstate/state/StatesState.java)"
+          cat > src/main/java/com/newstate/state/StatesState.java <<'NS_EOF'
+          package com.newstate.state;
+
+          import net.minecraft.nbt.NbtCompound;
+          import net.minecraft.nbt.NbtElement;
+          import net.minecraft.nbt.NbtList;
+          import net.minecraft.registry.RegistryWrapper;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.world.PersistentState;
+
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.UUID;
+
+          /** Все основанные государства (по одному на игрока). Хранится в мире. */
+          public class StatesState extends PersistentState {
+              public static final int SIZE = 128;
+
+              public record Data(String name, int style, int minX, int minZ) {}
+
+              private final Map<UUID, Data> states = new HashMap<>();
+
+              public static final PersistentState.Type<StatesState> TYPE =
+                      new PersistentState.Type<>(StatesState::new, StatesState::fromNbt, null);
+
+              public static StatesState get(MinecraftServer server) {
+                  return server.getOverworld().getPersistentStateManager().getOrCreate(TYPE, "newstate_states");
+              }
+
+              public Data getState(UUID owner) {
+                  return states.get(owner);
+              }
+
+              public boolean nameTaken(String name) {
+                  for (Data d : states.values()) {
+                      if (d.name().equalsIgnoreCase(name)) return true;
+                  }
+                  return false;
+              }
+
+              /** Пересекается ли новая зона 128x128 с уже существующей. */
+              public boolean overlaps(int minX, int minZ) {
+                  for (Data d : states.values()) {
+                      if (Math.abs(d.minX() - minX) < SIZE && Math.abs(d.minZ() - minZ) < SIZE) return true;
+                  }
+                  return false;
+              }
+
+              public void put(UUID owner, Data data) {
+                  states.put(owner, data);
+                  markDirty();
+              }
+
+              public static StatesState fromNbt(NbtCompound nbt, RegistryWrapper.WrapperLookup lookup) {
+                  StatesState s = new StatesState();
+                  NbtList list = nbt.getList("states", NbtElement.COMPOUND_TYPE);
+                  for (int i = 0; i < list.size(); i++) {
+                      NbtCompound c = list.getCompound(i);
+                      s.states.put(UUID.fromString(c.getString("owner")),
+                              new Data(c.getString("name"), c.getInt("style"), c.getInt("minX"), c.getInt("minZ")));
+                  }
+                  return s;
+              }
+
+              @Override
+              public NbtCompound writeNbt(NbtCompound nbt, RegistryWrapper.WrapperLookup lookup) {
+                  NbtList list = new NbtList();
+                  for (Map.Entry<UUID, Data> e : states.entrySet()) {
+                      NbtCompound c = new NbtCompound();
+                      c.putString("owner", e.getKey().toString());
+                      c.putString("name", e.getValue().name());
+                      c.putInt("style", e.getValue().style());
+                      c.putInt("minX", e.getValue().minX());
+                      c.putInt("minZ", e.getValue().minZ());
+                      list.add(c);
+                  }
+                  nbt.put("states", list);
+                  return nbt;
+              }
+          }
+          NS_EOF
+          mkdir -p "$(dirname src/main/java/com/newstate/state/GivenFlagsState.java)"
+          cat > src/main/java/com/newstate/state/GivenFlagsState.java <<'NS_EOF'
+          package com.newstate.state;
+
+          import net.minecraft.nbt.NbtCompound;
+          import net.minecraft.nbt.NbtElement;
+          import net.minecraft.nbt.NbtList;
+          import net.minecraft.nbt.NbtString;
+          import net.minecraft.registry.RegistryWrapper;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.world.PersistentState;
+
+          import java.util.HashSet;
+          import java.util.Set;
+          import java.util.UUID;
+
+          /** Запоминает, каким игрокам уже выдан стартовый флаг. */
+          public class GivenFlagsState extends PersistentState {
+              private final Set<UUID> given = new HashSet<>();
+
+              public static final PersistentState.Type<GivenFlagsState> TYPE =
+                      new PersistentState.Type<>(GivenFlagsState::new, GivenFlagsState::fromNbt, null);
+
+              public static GivenFlagsState get(MinecraftServer server) {
+                  return server.getOverworld().getPersistentStateManager().getOrCreate(TYPE, "newstate_given_flags");
+              }
+
+              /** @return true, если флаг ещё не выдавался (и теперь отмечено, что выдан) */
+              public boolean markGiven(UUID id) {
+                  boolean added = given.add(id);
+                  if (added) markDirty();
+                  return added;
+              }
+
+              public static GivenFlagsState fromNbt(NbtCompound nbt, RegistryWrapper.WrapperLookup lookup) {
+                  GivenFlagsState s = new GivenFlagsState();
+                  NbtList list = nbt.getList("given", NbtElement.STRING_TYPE);
+                  for (int i = 0; i < list.size(); i++) {
+                      s.given.add(UUID.fromString(list.getString(i)));
+                  }
+                  return s;
+              }
+
+              @Override
+              public NbtCompound writeNbt(NbtCompound nbt, RegistryWrapper.WrapperLookup lookup) {
+                  NbtList list = new NbtList();
+                  for (UUID id : given) list.add(NbtString.of(id.toString()));
+                  nbt.put("given", list);
+                  return nbt;
+              }
+          }
+          NS_EOF
+          mkdir -p "$(dirname src/main/java/com/newstate/item/ModItems.java)"
+          cat > src/main/java/com/newstate/item/ModItems.java <<'NS_EOF'
+          package com.newstate.item;
+
+          import com.newstate.NewStateMod;
+          import net.minecraft.item.Item;
+          import net.minecraft.registry.Registries;
+          import net.minecraft.registry.Registry;
+          import net.minecraft.util.Identifier;
+
+          public class ModItems {
+              public static final Item STATE_FLAG = new StateFlagItem(new Item.Settings().maxCount(1));
+
+              public static void register() {
+                  Registry.register(Registries.ITEM, Identifier.of(NewStateMod.MOD_ID, "state_flag"), STATE_FLAG);
+              }
+          }
+          NS_EOF
+          mkdir -p "$(dirname src/main/java/com/newstate/item/StateFlagItem.java)"
+          cat > src/main/java/com/newstate/item/StateFlagItem.java <<'NS_EOF'
+          package com.newstate.item;
+
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.item.Item;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.TypedActionResult;
+          import net.minecraft.world.World;
+
+          import java.util.function.Consumer;
+
+          public class StateFlagItem extends Item {
+              /** Клиентский код подставляет сюда открытие окна (на сервере остаётся пустым). */
+              public static Consumer<PlayerEntity> CLIENT_USE = p -> {};
+
+              public StateFlagItem(Settings settings) {
+                  super(settings);
+              }
+
+              @Override
+              public TypedActionResult<ItemStack> use(World world, PlayerEntity player, Hand hand) {
+                  ItemStack stack = player.getStackInHand(hand);
+                  if (world.isClient) {
+                      CLIENT_USE.accept(player);
+                  }
+                  return TypedActionResult.success(stack, world.isClient);
+              }
+          }
+          NS_EOF
+          mkdir -p "$(dirname src/main/java/com/newstate/client/ClientState.java)"
+          cat > src/main/java/com/newstate/client/ClientState.java <<'NS_EOF'
+          package com.newstate.client;
+
+          /** Государство игрока на стороне клиента (приходит с сервера). */
+          public final class ClientState {
+              private ClientState() {}
+
+              public record Info(String name, int style, int minX, int minZ) {}
+
+              private static Info info;
+
+              public static Info get() { return info; }
+              public static void set(Info i) { info = i; }
+              public static void clear() { info = null; }
           }
           NS_EOF
           mkdir -p "$(dirname src/main/java/com/newstate/client/NewStateClient.java)"
           cat > src/main/java/com/newstate/client/NewStateClient.java <<'NS_EOF'
           package com.newstate.client;
 
+          import com.newstate.item.StateFlagItem;
+          import com.newstate.net.StateSyncPayload;
           import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+          import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.text.Text;
 
           public class NewStateClient implements ClientModInitializer {
               @Override
               public void onInitializeClient() {
                   ZoneRenderer.init();
+
+                  ClientPlayNetworking.registerGlobalReceiver(StateSyncPayload.ID, (payload, context) ->
+                          ClientState.set(new ClientState.Info(payload.name(), payload.style(), payload.minX(), payload.minZ())));
+
+                  ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> ClientState.clear());
+
+                  // ПКМ с флагом: окно основания или сообщение, что государство уже есть
+                  StateFlagItem.CLIENT_USE = player -> {
+                      ClientState.Info own = ClientState.get();
+                      if (own != null) {
+                          player.sendMessage(Text.translatable("message.newstate.already_founded", own.name()), true);
+                      } else {
+                          MinecraftClient.getInstance().setScreen(new FoundStateScreen());
+                      }
+                  };
+              }
+          }
+          NS_EOF
+          mkdir -p "$(dirname src/main/java/com/newstate/client/FoundStateScreen.java)"
+          cat > src/main/java/com/newstate/client/FoundStateScreen.java <<'NS_EOF'
+          package com.newstate.client;
+
+          import com.newstate.NewStateMod;
+          import com.newstate.net.FoundStatePayload;
+          import com.newstate.state.FlagStyle;
+          import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.text.Text;
+
+          /** Окно основания государства: название + два цвета + узор флага. */
+          public class FoundStateScreen extends Screen {
+              private TextFieldWidget nameField;
+              private ButtonWidget color1Btn, color2Btn, patternBtn, confirmBtn;
+
+              private int c1 = 14;      // красный
+              private int c2 = 0;       // белый
+              private int pattern = 1;  // полоса
+              private int top;
+
+              public FoundStateScreen() {
+                  super(Text.translatable("screen.newstate.found.title"));
+              }
+
+              @Override
+              protected void init() {
+                  String oldName = nameField == null ? "" : nameField.getText();
+                  int cx = width / 2;
+                  top = Math.max(10, height / 2 - 105);
+
+                  nameField = new TextFieldWidget(textRenderer, cx - 100, top + 28, 200, 20,
+                          Text.translatable("screen.newstate.found.name"));
+                  nameField.setMaxLength(NewStateMod.NAME_MAX);
+                  nameField.setText(oldName);
+                  addDrawableChild(nameField);
+                  setInitialFocus(nameField);
+
+                  color1Btn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
+                      c1 = (c1 + 1) % 16;
+                      refresh();
+                  }).dimensions(cx - 100, top + 56, 200, 20).build());
+
+                  color2Btn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
+                      c2 = (c2 + 1) % 16;
+                      refresh();
+                  }).dimensions(cx - 100, top + 80, 200, 20).build());
+
+                  patternBtn = addDrawableChild(ButtonWidget.builder(Text.empty(), b -> {
+                      pattern = (pattern + 1) % FlagStyle.PATTERNS;
+                      refresh();
+                  }).dimensions(cx - 100, top + 104, 200, 20).build());
+
+                  confirmBtn = addDrawableChild(ButtonWidget.builder(Text.translatable("screen.newstate.found.confirm"), b -> {
+                      ClientPlayNetworking.send(new FoundStatePayload(nameField.getText().trim(), style()));
+                      close();
+                  }).dimensions(cx - 100, top + 190, 98, 20).build());
+
+                  addDrawableChild(ButtonWidget.builder(Text.translatable("screen.newstate.found.cancel"), b -> close())
+                          .dimensions(cx + 2, top + 190, 98, 20).build());
+
+                  nameField.setChangedListener(s -> updateConfirm());
+                  refresh();
+                  updateConfirm();
+              }
+
+              private int style() {
+                  return FlagStyle.pack(c1, c2, pattern);
+              }
+
+              private void updateConfirm() {
+                  int len = nameField.getText().trim().length();
+                  confirmBtn.active = len >= NewStateMod.NAME_MIN;
+              }
+
+              private void refresh() {
+                  color1Btn.setMessage(Text.translatable("screen.newstate.found.color1", Text.translatable("newstate.color." + c1)));
+                  color2Btn.setMessage(Text.translatable("screen.newstate.found.color2", Text.translatable("newstate.color." + c2)));
+                  patternBtn.setMessage(Text.translatable("screen.newstate.found.pattern", Text.translatable("newstate.pattern." + pattern)));
+              }
+
+              @Override
+              public boolean shouldPause() {
+                  return false;
+              }
+
+              @Override
+              public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
+                  super.render(ctx, mouseX, mouseY, delta);
+                  int cx = width / 2;
+                  ctx.drawCenteredTextWithShadow(textRenderer, title, cx, top, 0xFFFFFF);
+                  ctx.drawTextWithShadow(textRenderer, Text.translatable("screen.newstate.found.name"), cx - 100, top + 17, 0xA0A0A0);
+                  drawFlag(ctx, cx - 40, top + 134, 80, 48, style());
+              }
+
+              /** Рисует флаг прямоугольниками. */
+              public static void drawFlag(DrawContext g, int x, int y, int w, int h, int style) {
+                  int a = 0xFF000000 | FlagStyle.RGB[FlagStyle.color1(style)];
+                  int b = 0xFF000000 | FlagStyle.RGB[FlagStyle.color2(style)];
+                  g.fill(x, y, x + w, y + h, a);
+                  switch (FlagStyle.pattern(style)) {
+                      case 1 -> g.fill(x, y + h / 3, x + w, y + 2 * h / 3, b);
+                      case 2 -> g.fill(x + w / 3, y, x + 2 * w / 3, y + h, b);
+                      case 3 -> {
+                          int t = Math.max(2, h / 8);
+                          g.fill(x, y + h / 2 - t, x + w, y + h / 2 + t, b);
+                          g.fill(x + w / 3 - t, y, x + w / 3 + t, y + h, b);
+                      }
+                      case 4 -> {
+                          int t = Math.max(2, h / 8);
+                          g.fill(x, y, x + w, y + t, b);
+                          g.fill(x, y + h - t, x + w, y + h, b);
+                          g.fill(x, y, x + t, y + h, b);
+                          g.fill(x + w - t, y, x + w, y + h, b);
+                      }
+                      default -> { }
+                  }
+                  // тонкая тёмная обводка
+                  int o = 0xFF202020;
+                  g.fill(x - 1, y - 1, x + w + 1, y, o);
+                  g.fill(x - 1, y + h, x + w + 1, y + h + 1, o);
+                  g.fill(x - 1, y, x, y + h, o);
+                  g.fill(x + w, y, x + w + 1, y + h, o);
               }
           }
           NS_EOF
@@ -159,7 +682,11 @@ jobs:
           import net.minecraft.world.Heightmap;
           import org.joml.Matrix4f;
 
-          /** Рисует полупрозрачную ярко-зелёную границу территории 128x128, пока флаг в руке. */
+          /**
+           * Рисует полупрозрачную ярко-зелёную границу территории 128x128, пока флаг в руке.
+           * Пока государство не основано, зона следует за игроком (предпросмотр);
+           * после основания рисуется на зафиксированном месте.
+           */
           public class ZoneRenderer {
               public static final int SIZE = 128;
               private static final int WALL_HEIGHT = 3;           // высота зелёных блоков над землёй
@@ -179,9 +706,15 @@ jobs:
                   if (!player.getMainHandStack().isOf(ModItems.STATE_FLAG)
                           && !player.getOffHandStack().isOf(ModItems.STATE_FLAG)) return;
 
-                  // Территория центрируется на игроке (на шаге 2 фиксируем при основании)
-                  int minX = player.getBlockX() - SIZE / 2;
-                  int minZ = player.getBlockZ() - SIZE / 2;
+                  int minX, minZ;
+                  ClientState.Info own = ClientState.get();
+                  if (own != null) {
+                      minX = own.minX();
+                      minZ = own.minZ();
+                  } else {
+                      minX = player.getBlockX() - SIZE / 2;
+                      minZ = player.getBlockZ() - SIZE / 2;
+                  }
                   int maxX = minX + SIZE - 1;
                   int maxZ = minZ + SIZE - 1;
 
@@ -245,116 +778,88 @@ jobs:
               }
           }
           NS_EOF
-          mkdir -p "$(dirname src/main/java/com/newstate/item/ModItems.java)"
-          cat > src/main/java/com/newstate/item/ModItems.java <<'NS_EOF'
-          package com.newstate.item;
-
-          import com.newstate.NewStateMod;
-          import net.minecraft.item.Item;
-          import net.minecraft.registry.Registries;
-          import net.minecraft.registry.Registry;
-          import net.minecraft.util.Identifier;
-
-          public class ModItems {
-              public static final Item STATE_FLAG = new StateFlagItem(new Item.Settings().maxCount(1));
-
-              public static void register() {
-                  Registry.register(Registries.ITEM, Identifier.of(NewStateMod.MOD_ID, "state_flag"), STATE_FLAG);
-              }
-          }
-          NS_EOF
-          mkdir -p "$(dirname src/main/java/com/newstate/item/StateFlagItem.java)"
-          cat > src/main/java/com/newstate/item/StateFlagItem.java <<'NS_EOF'
-          package com.newstate.item;
-
-          import net.minecraft.entity.player.PlayerEntity;
-          import net.minecraft.item.Item;
-          import net.minecraft.item.ItemStack;
-          import net.minecraft.text.Text;
-          import net.minecraft.util.Hand;
-          import net.minecraft.util.TypedActionResult;
-          import net.minecraft.world.World;
-
-          public class StateFlagItem extends Item {
-              public StateFlagItem(Settings settings) {
-                  super(settings);
-              }
-
-              @Override
-              public TypedActionResult<ItemStack> use(World world, PlayerEntity player, Hand hand) {
-                  ItemStack stack = player.getStackInHand(hand);
-                  if (world.isClient) {
-                      // Шаг 2: здесь будем открывать окно (название + флаг)
-                      player.sendMessage(Text.translatable("message.newstate.flag_second_click"), true);
-                  }
-                  return TypedActionResult.success(stack, world.isClient);
-              }
-          }
-          NS_EOF
-          mkdir -p "$(dirname src/main/java/com/newstate/state/GivenFlagsState.java)"
-          cat > src/main/java/com/newstate/state/GivenFlagsState.java <<'NS_EOF'
-          package com.newstate.state;
-
-          import net.minecraft.nbt.NbtCompound;
-          import net.minecraft.nbt.NbtElement;
-          import net.minecraft.nbt.NbtList;
-          import net.minecraft.nbt.NbtString;
-          import net.minecraft.registry.RegistryWrapper;
-          import net.minecraft.server.MinecraftServer;
-          import net.minecraft.world.PersistentState;
-
-          import java.util.HashSet;
-          import java.util.Set;
-          import java.util.UUID;
-
-          /** Запоминает, каким игрокам уже выдан стартовый флаг. */
-          public class GivenFlagsState extends PersistentState {
-              private final Set<UUID> given = new HashSet<>();
-
-              public static final PersistentState.Type<GivenFlagsState> TYPE =
-                      new PersistentState.Type<>(GivenFlagsState::new, GivenFlagsState::fromNbt, null);
-
-              public static GivenFlagsState get(MinecraftServer server) {
-                  return server.getOverworld().getPersistentStateManager().getOrCreate(TYPE, "newstate_given_flags");
-              }
-
-              /** @return true, если флаг ещё не выдавался (и теперь отмечено, что выдан) */
-              public boolean markGiven(UUID id) {
-                  boolean added = given.add(id);
-                  if (added) markDirty();
-                  return added;
-              }
-
-              public static GivenFlagsState fromNbt(NbtCompound nbt, RegistryWrapper.WrapperLookup lookup) {
-                  GivenFlagsState s = new GivenFlagsState();
-                  NbtList list = nbt.getList("given", NbtElement.STRING_TYPE);
-                  for (int i = 0; i < list.size(); i++) {
-                      s.given.add(UUID.fromString(list.getString(i)));
-                  }
-                  return s;
-              }
-
-              @Override
-              public NbtCompound writeNbt(NbtCompound nbt, RegistryWrapper.WrapperLookup lookup) {
-                  NbtList list = new NbtList();
-                  for (UUID id : given) list.add(NbtString.of(id.toString()));
-                  nbt.put("given", list);
-                  return nbt;
-              }
-          }
-          NS_EOF
           mkdir -p "$(dirname src/main/resources/assets/newstate/lang/en_us.json)"
           cat > src/main/resources/assets/newstate/lang/en_us.json <<'NS_EOF'
           {
             "item.newstate.state_flag": "New State",
-            "message.newstate.flag_second_click": "The founding window will open here (step 2)"
+            "message.newstate.already_founded": "You have already founded the state "%s"",
+            "message.newstate.already_exists": "You already have a state",
+            "message.newstate.founded_broadcast": "%s founded the state "%s"",
+            "message.newstate.bad_name": "The name must be 3 to 24 characters long",
+            "message.newstate.no_flag": "You must hold the flag in your hand",
+            "message.newstate.overlap": "This overlaps another state's territory",
+            "message.newstate.name_taken": "This name is already taken",
+            "message.newstate.wrong_dimension": "A state can only be founded in the Overworld",
+            "screen.newstate.found.title": "Found a state",
+            "screen.newstate.found.name": "State name",
+            "screen.newstate.found.color1": "Main color: %s",
+            "screen.newstate.found.color2": "Second color: %s",
+            "screen.newstate.found.pattern": "Pattern: %s",
+            "screen.newstate.found.confirm": "Found",
+            "screen.newstate.found.cancel": "Cancel",
+            "newstate.color.0": "White",
+            "newstate.color.1": "Orange",
+            "newstate.color.2": "Magenta",
+            "newstate.color.3": "Light blue",
+            "newstate.color.4": "Yellow",
+            "newstate.color.5": "Lime",
+            "newstate.color.6": "Pink",
+            "newstate.color.7": "Gray",
+            "newstate.color.8": "Light gray",
+            "newstate.color.9": "Cyan",
+            "newstate.color.10": "Purple",
+            "newstate.color.11": "Blue",
+            "newstate.color.12": "Brown",
+            "newstate.color.13": "Green",
+            "newstate.color.14": "Red",
+            "newstate.color.15": "Black",
+            "newstate.pattern.0": "Plain",
+            "newstate.pattern.1": "Horizontal stripe",
+            "newstate.pattern.2": "Vertical stripe",
+            "newstate.pattern.3": "Cross",
+            "newstate.pattern.4": "Border"
           }
           NS_EOF
           mkdir -p "$(dirname src/main/resources/assets/newstate/lang/ru_ru.json)"
           cat > src/main/resources/assets/newstate/lang/ru_ru.json <<'NS_EOF'
           {
             "item.newstate.state_flag": "Новое государство",
-            "message.newstate.flag_second_click": "Здесь откроется окно основания государства (шаг 2)"
+            "message.newstate.already_founded": "Вы уже основали государство «%s»",
+            "message.newstate.already_exists": "У вас уже есть государство",
+            "message.newstate.founded_broadcast": "%s основал(а) государство «%s»",
+            "message.newstate.bad_name": "Название должно быть от 3 до 24 символов",
+            "message.newstate.no_flag": "Нужно держать флаг в руке",
+            "message.newstate.overlap": "Здесь пересекается территория другого государства",
+            "message.newstate.name_taken": "Такое название уже занято",
+            "message.newstate.wrong_dimension": "Государство можно основать только в Верхнем мире",
+            "screen.newstate.found.title": "Основание государства",
+            "screen.newstate.found.name": "Название государства",
+            "screen.newstate.found.color1": "Основной цвет: %s",
+            "screen.newstate.found.color2": "Второй цвет: %s",
+            "screen.newstate.found.pattern": "Узор: %s",
+            "screen.newstate.found.confirm": "Основать",
+            "screen.newstate.found.cancel": "Отмена",
+            "newstate.color.0": "Белый",
+            "newstate.color.1": "Оранжевый",
+            "newstate.color.2": "Пурпурный",
+            "newstate.color.3": "Голубой",
+            "newstate.color.4": "Жёлтый",
+            "newstate.color.5": "Лаймовый",
+            "newstate.color.6": "Розовый",
+            "newstate.color.7": "Серый",
+            "newstate.color.8": "Светло-серый",
+            "newstate.color.9": "Бирюзовый",
+            "newstate.color.10": "Фиолетовый",
+            "newstate.color.11": "Синий",
+            "newstate.color.12": "Коричневый",
+            "newstate.color.13": "Зелёный",
+            "newstate.color.14": "Красный",
+            "newstate.color.15": "Чёрный",
+            "newstate.pattern.0": "Сплошной",
+            "newstate.pattern.1": "Горизонтальная полоса",
+            "newstate.pattern.2": "Вертикальная полоса",
+            "newstate.pattern.3": "Крест",
+            "newstate.pattern.4": "Рамка"
           }
           NS_EOF
           mkdir -p "$(dirname src/main/resources/assets/newstate/models/item/state_flag.json)"
